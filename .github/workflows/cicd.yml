@@ -1,0 +1,169 @@
+name: CI/CD Pipeline with ML Quality Gate
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/demo-microservice
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+    
+    - name: Log in to Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Extract metadata
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        tags: |
+          type=ref,event=branch
+          type=sha,prefix={{branch}}-
+          type=raw,value=latest,enable={{is_default_branch}}
+    
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./demo-microservice
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+    
+    - name: Set up kubectl
+      uses: azure/setup-kubectl@v3
+      with:
+        version: 'latest'
+    
+    - name: Set up kind
+      uses: helm/kind-action@v1.8.0
+      with:
+        version: 'v0.20.0'
+    
+    - name: Create kind cluster
+      run: |
+        kind create cluster --name quality-gate-cluster --wait 5m || true
+        kubectl cluster-info --context kind-quality-gate-cluster
+    
+    - name: Wait for cluster to be ready
+      run: |
+        kubectl wait --for=condition=Ready nodes --all --timeout=300s
+    
+    - name: Deploy infrastructure (if not exists)
+      run: |
+        # Check if infrastructure is already deployed
+        if ! kubectl get namespace monitoring 2>/dev/null; then
+          kubectl create namespace monitoring || true
+          kubectl apply -f k8s/infrastructure/ || true
+        fi
+    
+    - name: Wait for Prometheus to be ready
+      run: |
+        kubectl wait --for=condition=available deployment/prometheus -n monitoring --timeout=300s || true
+    
+    - name: Deploy demo microservice
+      run: |
+        # Get image tag
+        IMAGE_TAG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}"
+        
+        # Update deployment manifest with image
+        sed "s|IMAGE_PLACEHOLDER|${IMAGE_TAG}|g" k8s/demo-microservice/deployment.yaml | kubectl apply -f -
+        
+        # Wait for deployment to be ready
+        kubectl rollout status deployment/demo-microservice -n default --timeout=300s
+    
+    - name: Wait for service to be ready
+      run: |
+        kubectl wait --for=condition=ready pod -l app=demo-microservice --timeout=300s
+    
+    - name: Generate load for metrics collection
+      run: |
+        # Get service endpoint
+        SERVICE_IP=$(kubectl get svc demo-microservice -o jsonpath='{.spec.clusterIP}')
+        SERVICE_PORT=$(kubectl get svc demo-microservice -o jsonpath='{.spec.ports[0].port}')
+        
+        # Generate load for 2 minutes
+        for i in {1..120}; do
+          curl -s http://${SERVICE_IP}:${SERVICE_PORT}/health > /dev/null || true
+          curl -s http://${SERVICE_IP}:${SERVICE_PORT}/api/data > /dev/null || true
+          sleep 1
+        done &
+        LOAD_PID=$!
+        
+        # Wait a bit for metrics to accumulate
+        sleep 30
+    
+    - name: Evaluate deployment with Quality Gate
+      id: quality_gate
+      run: |
+        # Get Quality Gate service endpoint
+        QUALITY_GATE_IP=$(kubectl get svc quality-gate-service -o jsonpath='{.spec.clusterIP}' 2>/dev/null || echo "localhost")
+        QUALITY_GATE_PORT=$(kubectl get svc quality-gate-service -o jsonpath='{.spec.ports[0].port}' 2>/dev/null || echo "8000")
+        
+        # Port forward if service is not accessible
+        if [ "$QUALITY_GATE_IP" = "localhost" ]; then
+          kubectl port-forward svc/quality-gate-service 8000:8000 -n default &
+          PORT_FORWARD_PID=$!
+          sleep 5
+        fi
+        
+        # Call Quality Gate API
+        RESPONSE=$(curl -s -X POST "http://localhost:${QUALITY_GATE_PORT}/evaluate" \
+          -H "Content-Type: application/json" \
+          -d "{
+            \"deployment_name\": \"demo-microservice\",
+            \"namespace\": \"default\",
+            \"image_tag\": \"${{ steps.meta.outputs.version }}\",
+            \"commit_sha\": \"${{ github.sha }}\",
+            \"wait_minutes\": 2
+          }" || echo '{"decision":"fail","error":"Quality Gate unavailable"}')
+        
+        echo "Quality Gate Response: $RESPONSE"
+        
+        # Extract decision
+        DECISION=$(echo $RESPONSE | jq -r '.decision // "fail"')
+        CONFIDENCE=$(echo $RESPONSE | jq -r '.confidence // 0.0')
+        
+        echo "decision=$DECISION" >> $GITHUB_OUTPUT
+        echo "confidence=$CONFIDENCE" >> $GITHUB_OUTPUT
+        
+        # Kill port forward if started
+        if [ ! -z "$PORT_FORWARD_PID" ]; then
+          kill $PORT_FORWARD_PID 2>/dev/null || true
+        fi
+    
+    - name: Rollback on failure
+      if: steps.quality_gate.outputs.decision == 'fail'
+      run: |
+        echo "Quality Gate evaluation FAILED. Rolling back deployment..."
+        kubectl rollout undo deployment/demo-microservice -n default
+        kubectl rollout status deployment/demo-microservice -n default --timeout=300s
+        echo "Rollback completed"
+    
+    - name: Report results
+      run: |
+        if [ "${{ steps.quality_gate.outputs.decision }}" == "pass" ]; then
+          echo "✅ Deployment PASSED Quality Gate (confidence: ${{ steps.quality_gate.outputs.confidence }})"
+        else
+          echo "❌ Deployment FAILED Quality Gate (confidence: ${{ steps.quality_gate.outputs.confidence }})"
+          exit 1
+        fi
+

@@ -57,7 +57,7 @@ def simulate_variable_behavior():
         time.sleep(base_latency)
     
     # Occasional errors (5% chance)
-    if random.random() < 0.05:
+    if random.random() < 0.20:
         raise Exception("Simulated error for testing")
 
 
